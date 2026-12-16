@@ -1,7 +1,7 @@
 import {Component, NgZone} from '@angular/core';
 import {HttpClient} from '@angular/common/http';
 import {Router} from '@angular/router';
-import {switchMap, take} from 'rxjs/operators';
+import {finalize, map, shareReplay, switchMap, take, tap} from 'rxjs/operators';
 
 import {Message} from 'primeng/api';
 import {NgHcaptchaService} from "ng-hcaptcha";
@@ -10,7 +10,7 @@ import {BackendService, ExampleKey} from 'src/app/services/backend.service';
 import {TrackingService} from 'src/app/services/tracking.service';
 import {UserInfoService} from "src/app/services/user-info.service";
 import {FormControl, FormGroup, Validators} from "@angular/forms";
-import {catchError, of} from "rxjs";
+import {Observable} from "rxjs";
 import {FilesService, JobsService} from "../../../api/mmli-backend/v1";
 
 @Component({
@@ -42,6 +42,8 @@ export class ConfigurationComponent {
   selectedFileToReview: any|null = null;
 
   jobId = '';
+  pendingUploads = 0;
+  private pendingJobId$: Observable<string> | null = null;
 
   constructor(
     private router: Router,
@@ -102,13 +104,42 @@ export class ConfigurationComponent {
   }
 
   onUploadedFile(uploadedFile:any, file:any) {
-    file.uploadedFile = uploadedFile;
+    if (!uploadedFile) {
+      return;
+    }
 
-    this.filesApi.uploadFileBucketNameUploadPost('molli', file.uploadedFile, this.jobId).subscribe((resp) => {
-      if (!this.jobId) {
-        this.jobId = resp.jobID;
+    this.hasBackendError = false;
+    file.uploadedFile = uploadedFile;
+    file.status = 'processing';
+    file.status_details = 'Uploading file...';
+    this.pendingUploads++;
+
+    this.uploadStructureFile(uploadedFile).pipe(
+      finalize(() => {
+        this.pendingUploads = Math.max(0, this.pendingUploads - 1);
+      })
+    ).subscribe({
+      next: (resp) => {
+        if (!this.jobId && resp?.jobID) {
+          this.jobId = resp.jobID;
+        }
+        file.status = 'success';
+        file.status_details = 'Ready for execution';
+      },
+      error: (err) => {
+        console.error('Error uploading file:', err);
+        file.uploadedFile = null;
+        file.status = 'error';
+        file.status_details = 'Upload failed';
+        this.hasBackendError = true;
+        this.jobFailedMessages = [
+          {
+            severity: 'error',
+            detail: `Failed to upload "${uploadedFile.name}". Please try again.`
+          }
+        ];
       }
-    }, (err) => console.error(err));
+    });
 
 //todo: change this to real data
     file.results = [
@@ -121,6 +152,54 @@ export class ConfigurationComponent {
       {label: 'EEEEE'},
       {label: 'FFFFF'},
     ];
+  }
+
+  private uploadStructureFile(uploadedFile: Blob): Observable<any> {
+    if (this.jobId) {
+      return this.filesApi.uploadFileBucketNameUploadPost('molli', uploadedFile, this.jobId);
+    }
+    if (this.pendingJobId$) {
+      return this.pendingJobId$.pipe(
+        switchMap((jobId) => this.filesApi.uploadFileBucketNameUploadPost('molli', uploadedFile, jobId))
+      );
+    }
+    const firstUpload$ = this.filesApi.uploadFileBucketNameUploadPost('molli', uploadedFile, this.jobId).pipe(
+      tap((resp) => {
+        if (resp?.jobID) {
+          this.jobId = resp.jobID;
+        }
+      }),
+      finalize(() => {
+        if (this.pendingJobId$ === pendingJobId$) {
+          this.pendingJobId$ = null;
+        }
+      }),
+      shareReplay(1)
+    );
+    const pendingJobId$ = firstUpload$.pipe(
+      map((resp) => {
+        if (!resp?.jobID) {
+          throw new Error('Upload response did not include a jobID.');
+        }
+        return resp.jobID as string;
+      })
+    );
+    this.pendingJobId$ = pendingJobId$;
+    return firstUpload$;
+  }
+
+  areAllFilesUploaded(): boolean {
+    return this.fileUploadArray.length === 2 && this.fileUploadArray.every((file) => !!file.uploadedFile);
+  }
+
+  isSubmitDisabled(): boolean {
+    if (this.disableCopyPaste) {
+      return true;
+    }
+    if (this.selectedInputMethod === 'copy_and_paste') {
+      return !this.areAllFilesUploaded() || this.pendingUploads > 0 || !this.jobId;
+    }
+    return false;
   }
 
   hasAnyFileBeenUploaded():boolean {
@@ -148,17 +227,36 @@ return true;
         );
     } else {
       const data = this.parseUserInput();
+      if (!data.cores || !data.subs) {
+        this.hasBackendError = true;
+        this.jobFailedMessages = [
+          { severity: 'error', detail: 'Please upload both a Core Structures file and a Substituent Structures file before submitting.' }
+        ];
+        return;
+      }
+      if (!this.jobId || this.pendingUploads > 0) {
+        this.hasBackendError = true;
+        this.jobFailedMessages = [
+          { severity: 'error', detail: 'Please wait for both file uploads to finish before submitting.' }
+        ];
+        return;
+      }
+      this.hasBackendError = false;
       console.log(`Submitting MOLLI job:`, data);
       //this.backendService.submitJob(data.cores, data.subs, this.userEmail.trim(), this.jobId);
       return this.jobsApi.createJobJobTypeJobsPost('molli', {
         job_id: this.jobId,
         run_id: '',   // TODO: support multiple runs?
-        job_info: `{\"CORES_FILE_NAME\":\"${data.cores.name}\",\"SUBS_FILE_NAME\":\"${data.subs.name}\"}`,
+        job_info: JSON.stringify({
+          CORES_FILE_NAME: data.cores.name,
+          SUBS_FILE_NAME: data.subs.name,
+        }),
         email: this.userEmail.trim(),
       }).subscribe(
         (data) => {
           this.router.navigate(['/results', this.jobId]);
-        }
+        },
+        (error) => this.handleJobSubmissionError(error)
       );
     }
   }
@@ -171,10 +269,16 @@ return true;
   }
 
   handleJobSubmissionError(error: any): void {
+    const message = error?.error?.message || error?.message || 'an unexpected error';
     this.ngZone.run(() => {
-      console.error('Error getting contacts via subscribe() method:', error.error.message);
+      console.error('Error submitting MOLLI job:', message);
       this.hasBackendError = true;
-      this.jobFailedMessages[0].detail = 'Job failed due to ' + error.error.message + '. Please try again, or click the feedback link at the bottom of the page to report a problem.'
+      this.jobFailedMessages = [
+        {
+          severity: 'error',
+          detail: 'Job failed due to ' + message + '. Please try again, or click the feedback link at the bottom of the page to report a problem.'
+        }
+      ];
     });
   }
 

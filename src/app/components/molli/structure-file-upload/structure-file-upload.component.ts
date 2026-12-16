@@ -21,6 +21,8 @@ export class StructureFileUploadComponent {
   }
 
   onUpload(e:any) {
-    this.onUploadedFile.emit(e.files[0]);
+    if (e?.files?.length) {
+      this.onUploadedFile.emit(e.files[0]);
+    }
   }
 }

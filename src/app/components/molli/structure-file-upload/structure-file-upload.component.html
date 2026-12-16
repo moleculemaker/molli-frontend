@@ -2,7 +2,7 @@
     name="demo[]"
     styleClass="file_upload"
 
-    url="https://www.primefaces.org/cdn/api/upload.php"
+    [customUpload]="true"
 
     [multiple]="false"
     accept=".cdxml"
@@ -15,7 +15,7 @@
     uploadStyleClass="p-button-text"
     [showCancelButton]="false"
 
-    (onUpload)="onUpload($event)"
+    (uploadHandler)="onUpload($event)"
 >
     <ng-template pTemplate="toolbar">
         <div class="instructions">

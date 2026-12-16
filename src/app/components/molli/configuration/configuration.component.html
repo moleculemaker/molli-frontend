@@ -139,7 +139,7 @@
             <div class="buttons">
                 <br>
                 <button pButton type="button" label="Get the Molli Result" (click)="submitData()"
-                    icon="pi pi-arrow-right" iconPos="right" styleClass="p-button-xs" [disabled]="false && (selectedInputMethod==='copy_and_paste') && fileUploadArray.length === 2"></button>
+                    icon="pi pi-arrow-right" iconPos="right" styleClass="p-button-xs" [disabled]="isSubmitDisabled()"></button>
             </div>
         </div>
     </div>

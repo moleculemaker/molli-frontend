@@ -17,6 +17,7 @@ import { DialogModule } from 'primeng/dialog';
 import { DropdownModule } from 'primeng/dropdown';
 import { FileUploadModule } from 'primeng/fileupload';
 import { InputNumberModule } from 'primeng/inputnumber';
+import { InputTextModule } from 'primeng/inputtext';
 import { MenuModule } from "primeng/menu";
 import { MessagesModule } from 'primeng/messages';
 import { MultiSelectModule } from 'primeng/multiselect';
@@ -77,6 +78,7 @@ const initAppFn = (envService: EnvironmentService) => {
     DialogModule,
     DropdownModule,
     InputNumberModule,
+    InputTextModule,
     FileUploadModule,
     MessagesModule,
     MenuModule,

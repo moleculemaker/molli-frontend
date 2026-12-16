@@ -1,7 +1,7 @@
-import {Component, NgZone} from '@angular/core';
+import {Component, NgZone, OnDestroy} from '@angular/core';
 import {HttpClient} from '@angular/common/http';
 import {Router} from '@angular/router';
-import {finalize, map, shareReplay, switchMap, take, tap} from 'rxjs/operators';
+import {catchError, finalize, map, shareReplay, switchMap, take, takeUntil, tap} from 'rxjs/operators';
 
 import {Message} from 'primeng/api';
 import {NgHcaptchaService} from "ng-hcaptcha";
@@ -9,16 +9,15 @@ import {NgHcaptchaService} from "ng-hcaptcha";
 import {BackendService, ExampleKey} from 'src/app/services/backend.service';
 import {TrackingService} from 'src/app/services/tracking.service';
 import {UserInfoService} from "src/app/services/user-info.service";
-import {FormControl, FormGroup, Validators} from "@angular/forms";
-import {Observable} from "rxjs";
-import {FilesService, JobsService} from "../../../api/mmli-backend/v1";
+import {Observable, of, Subject, Subscription} from "rxjs";
+import {FilesService, JobsService, JobType} from "../../../api/mmli-backend/v1";
 
 @Component({
   selector: 'app-configuration',
   templateUrl: './configuration.component.html',
   styleUrls: ['./configuration.component.scss']
 })
-export class ConfigurationComponent {
+export class ConfigurationComponent implements OnDestroy {
   get userInfo() {
     return this.userInfoService.userInfo;
   }
@@ -35,7 +34,7 @@ export class ConfigurationComponent {
     { label: 'Upload 2 Files', icon: 'pi pi-cloud-upload', value: 'copy_and_paste' },
     { label: 'Select an Example', icon: 'pi pi-table', value: 'use_example' },
   ];
-  selectedInputMethod: any | null = 'copy_and_paste'; //this.inputMethods[0];
+  selectedInputMethod: 'copy_and_paste' | 'use_example' = 'copy_and_paste'; //this.inputMethods[0];
 
   fileUploadArray: any[] = []; //master list of files needing to be uploaded to the server (and stores results once completed)
   exampleFileArray: any[] = []; //master list of files for example case
@@ -43,7 +42,9 @@ export class ConfigurationComponent {
 
   jobId = '';
   pendingUploads = 0;
+  isSubmitting = false;
   private pendingJobId$: Observable<string> | null = null;
+  private readonly destroy$ = new Subject<void>();
 
   constructor(
     private router: Router,
@@ -59,7 +60,7 @@ export class ConfigurationComponent {
 
   ngOnInit() {
     // If user is logged in, populate email field automatically
-    this.userInfo.pipe(take(1)).subscribe((userInfo) => {
+    this.userInfo.pipe(take(1), takeUntil(this.destroy$)).subscribe((userInfo) => {
       this.userEmail = userInfo?.email || '';
     });
     this.getExampleData();
@@ -85,8 +86,8 @@ export class ConfigurationComponent {
       ]},
 */
     this.fileUploadArray = [
-      {type: 'core', status: 'processing', status_details: 'Ready for execution', uploadedFile: null},
-      {type: 'substituent', status: 'processing', status_details: 'Ready for execution', uploadedFile: null}
+      {type: 'core', status: 'idle', status_details: '', uploadedFile: null, uploadSub: null as Subscription | null},
+      {type: 'substituent', status: 'idle', status_details: '', uploadedFile: null, uploadSub: null as Subscription | null}
     ];
     this.exampleFileArray = [
       {type: 'core', status: 'success', status_details: 'Ready for execution', uploadedFile: {name: 'cores_example1.cdxml', size: 36742}},
@@ -103,9 +104,22 @@ export class ConfigurationComponent {
     // this.trackingService.trackSelectExampleData(this.selectedExample.label);
   }
 
-  onUploadedFile(uploadedFile:any, file:any) {
+  ngOnDestroy(): void {
+    this.destroy$.next();
+    this.destroy$.complete();
+  }
+
+  onInputMethodChange(): void {
+    this.hasBackendError = false;
+  }
+
+  onUploadedFile(uploadedFile: File, file: any) {
     if (!uploadedFile) {
       return;
+    }
+
+    if (file.uploadSub && !file.uploadSub.closed) {
+      file.uploadSub.unsubscribe();
     }
 
     this.hasBackendError = false;
@@ -114,9 +128,11 @@ export class ConfigurationComponent {
     file.status_details = 'Uploading file...';
     this.pendingUploads++;
 
-    this.uploadStructureFile(uploadedFile).pipe(
+    const sub = this.uploadStructureFile(uploadedFile).pipe(
+      takeUntil(this.destroy$),
       finalize(() => {
         this.pendingUploads = Math.max(0, this.pendingUploads - 1);
+        file.uploadSub = null;
       })
     ).subscribe({
       next: (resp) => {
@@ -132,14 +148,19 @@ export class ConfigurationComponent {
         file.status = 'error';
         file.status_details = 'Upload failed';
         this.hasBackendError = true;
+        const message = this.extractBackendErrorMessage(err);
         this.jobFailedMessages = [
           {
             severity: 'error',
-            detail: `Failed to upload "${uploadedFile.name}". Please try again.`
+            detail: `Failed to upload "${uploadedFile.name}" (${message}). Please try again.`
           }
         ];
       }
     });
+
+    if (!sub.closed) {
+      file.uploadSub = sub;
+    }
 
 //todo: change this to real data
     file.results = [
@@ -154,35 +175,64 @@ export class ConfigurationComponent {
     ];
   }
 
-  private uploadStructureFile(uploadedFile: Blob): Observable<any> {
+  removeFile(file: any): void {
+    if (file.uploadSub && !file.uploadSub.closed) {
+      file.uploadSub.unsubscribe();
+    }
+    file.uploadSub = null;
+    file.uploadedFile = null;
+    file.status = 'idle';
+    file.status_details = '';
+    file.results = null;
+    this.hasBackendError = false;
+
+    if (this.fileUploadArray.every((item) => !item.uploadedFile && (!item.uploadSub || item.uploadSub.closed))) {
+      this.jobId = '';
+      this.pendingJobId$ = null;
+    }
+  }
+
+  private uploadStructureFile(uploadedFile: File): Observable<any> {
     if (this.jobId) {
-      return this.filesApi.uploadFileBucketNameUploadPost('molli', uploadedFile, this.jobId);
+      return this.filesApi.uploadFileBucketNameUploadPost(JobType.Molli, uploadedFile, this.jobId);
     }
     if (this.pendingJobId$) {
-      return this.pendingJobId$.pipe(
-        switchMap((jobId) => this.filesApi.uploadFileBucketNameUploadPost('molli', uploadedFile, jobId))
+      const currentPending$ = this.pendingJobId$;
+      return currentPending$.pipe(
+        map((jobId) => ({ jobId: jobId as string | undefined })),
+        catchError(() => {
+          // Clear failed job_id minting promise so this file can still upload independently.
+          if (this.pendingJobId$ === currentPending$) {
+            this.pendingJobId$ = null;
+          }
+          return of({ jobId: undefined as string | undefined });
+        }),
+        switchMap(({ jobId }) => {
+          const targetJobId = jobId ?? (this.jobId || undefined);
+          if (!targetJobId) {
+            return this.uploadStructureFile(uploadedFile);
+          }
+          return this.filesApi.uploadFileBucketNameUploadPost(JobType.Molli, uploadedFile, targetJobId);
+        })
       );
     }
-    const firstUpload$ = this.filesApi.uploadFileBucketNameUploadPost('molli', uploadedFile, this.jobId).pipe(
+    let pendingJobId$: Observable<string>;
+    const firstUpload$ = this.filesApi.uploadFileBucketNameUploadPost(JobType.Molli, uploadedFile, this.jobId || undefined).pipe(
       tap((resp) => {
-        if (resp?.jobID) {
-          this.jobId = resp.jobID;
+        if (!resp?.jobID) {
+          throw new Error('Upload response did not include a jobID.');
         }
+        this.jobId = resp.jobID;
       }),
       finalize(() => {
         if (this.pendingJobId$ === pendingJobId$) {
           this.pendingJobId$ = null;
         }
       }),
-      shareReplay(1)
+      shareReplay({ bufferSize: 1, refCount: true })
     );
-    const pendingJobId$ = firstUpload$.pipe(
-      map((resp) => {
-        if (!resp?.jobID) {
-          throw new Error('Upload response did not include a jobID.');
-        }
-        return resp.jobID as string;
-      })
+    pendingJobId$ = firstUpload$.pipe(
+      map((resp) => resp.jobID as string)
     );
     this.pendingJobId$ = pendingJobId$;
     return firstUpload$;
@@ -193,22 +243,23 @@ export class ConfigurationComponent {
   }
 
   isSubmitDisabled(): boolean {
+    if (this.isSubmitting) {
+      return true;
+    }
+    if (this.selectedInputMethod === 'use_example') {
+      return false;
+    }
     if (this.disableCopyPaste) {
       return true;
     }
     if (this.selectedInputMethod === 'copy_and_paste') {
       return !this.areAllFilesUploaded() || this.pendingUploads > 0 || !this.jobId;
     }
-    return false;
+    return true;
   }
 
-  hasAnyFileBeenUploaded():boolean {
-//todo: determine if we need this feature or not
-return true;
-
-    return this.fileUploadArray.find(obj=>{
-      return (obj.uploadedFile) ? true : false;
-    });
+  hasAnyFileBeenUploaded(): boolean {
+    return this.fileUploadArray.some((obj) => !!obj.uploadedFile);
   }
 
   reviewResults(file:any) {
@@ -216,15 +267,26 @@ return true;
   }
 
   submitData() {
+    if (this.isSubmitting) {
+      return;
+    }
+    this.hasBackendError = false;
+
     // if the user uses example file, return precompiled result
     // else send sequence to backend, jump to results page
     if (this.selectedInputMethod == 'use_example') {
-      return this.backendService.getExampleJobPostResponse(ExampleKey.EXAMPLE1)
-        .subscribe(
-          (data) => {
-            this.router.navigate(['/results', data.jobId]);
-          }
-        );
+      this.isSubmitting = true;
+      return this.backendService.getExampleJobPostResponse(ExampleKey.EXAMPLE1).pipe(
+        takeUntil(this.destroy$),
+        finalize(() => {
+          this.isSubmitting = false;
+        })
+      ).subscribe({
+        next: (data) => {
+          this.router.navigate(['/results', data.jobId]);
+        },
+        error: (error) => this.handleJobSubmissionError(error),
+      });
     } else {
       const data = this.parseUserInput();
       if (!data.cores || !data.subs) {
@@ -241,23 +303,27 @@ return true;
         ];
         return;
       }
-      this.hasBackendError = false;
       console.log(`Submitting MOLLI job:`, data);
-      //this.backendService.submitJob(data.cores, data.subs, this.userEmail.trim(), this.jobId);
-      return this.jobsApi.createJobJobTypeJobsPost('molli', {
+      this.isSubmitting = true;
+      return this.jobsApi.createJobJobTypeJobsPost(JobType.Molli, {
         job_id: this.jobId,
         run_id: '',   // TODO: support multiple runs?
         job_info: JSON.stringify({
           CORES_FILE_NAME: data.cores.name,
           SUBS_FILE_NAME: data.subs.name,
         }),
-        email: this.userEmail.trim(),
-      }).subscribe(
-        (data) => {
-          this.router.navigate(['/results', this.jobId]);
+        email: (this.userEmail || '').trim(),
+      }).pipe(
+        takeUntil(this.destroy$),
+        finalize(() => {
+          this.isSubmitting = false;
+        })
+      ).subscribe({
+        next: (resp) => {
+          this.router.navigate(['/results', resp?.job_id || this.jobId]);
         },
-        (error) => this.handleJobSubmissionError(error)
-      );
+        error: (error) => this.handleJobSubmissionError(error),
+      });
     }
   }
 
@@ -268,8 +334,19 @@ return true;
     return { cores, subs };
   }
 
+  extractBackendErrorMessage(error: any): string {
+    const detail = error?.error?.detail;
+    if (typeof detail === 'string' && detail.trim()) {
+      return detail.trim();
+    }
+    if (Array.isArray(detail) && detail.length > 0) {
+      return detail.map((item: any) => item?.msg || JSON.stringify(item)).join('; ');
+    }
+    return error?.error?.message || error?.error?.error || error?.message || 'an unexpected error';
+  }
+
   handleJobSubmissionError(error: any): void {
-    const message = error?.error?.message || error?.message || 'an unexpected error';
+    const message = this.extractBackendErrorMessage(error);
     this.ngZone.run(() => {
       console.error('Error submitting MOLLI job:', message);
       this.hasBackendError = true;
@@ -283,11 +360,12 @@ return true;
   }
 
   subscribeMailingList() {
-    if (this.subscribeToEmail) {
-      this.backendService.addEmail(this.userEmail).subscribe(() => {});
-    } else {
-      this.backendService.removeEmail(this.userEmail).subscribe(() => {});
-    }
+    const request$ = this.subscribeToEmail
+      ? this.backendService.addEmail(this.userEmail)
+      : this.backendService.removeEmail(this.userEmail);
+    request$.pipe(takeUntil(this.destroy$)).subscribe({
+      error: (err) => console.error('Failed to update mailing list subscription:', err),
+    });
   }
 
 }

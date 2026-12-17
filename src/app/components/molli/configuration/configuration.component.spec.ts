@@ -1,7 +1,8 @@
-import { HttpClientTestingModule } from '@angular/common/http/testing';
+import { HttpClientTestingModule, HttpTestingController } from '@angular/common/http/testing';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { FormsModule } from '@angular/forms';
 import { NoopAnimationsModule } from '@angular/platform-browser/animations';
+import { Router } from '@angular/router';
 import { RouterTestingModule } from '@angular/router/testing';
 import { Subject, of, throwError } from 'rxjs';
 
@@ -33,6 +34,8 @@ describe('ConfigurationComponent', () => {
   let jobsApiSpy: jasmine.SpyObj<JobsService>;
   let backendServiceSpy: jasmine.SpyObj<BackendService>;
   let userInfoSubject: Subject<UserInfo | undefined>;
+  let httpTestingController: HttpTestingController;
+  let router: Router;
 
   beforeEach(async () => {
     filesApiSpy = jasmine.createSpyObj<FilesService>('FilesService', ['uploadFileBucketNameUploadPost']);
@@ -80,7 +83,13 @@ describe('ConfigurationComponent', () => {
 
     fixture = TestBed.createComponent(ConfigurationComponent);
     component = fixture.componentInstance;
+    httpTestingController = TestBed.inject(HttpTestingController);
+    router = TestBed.inject(Router);
     fixture.detectChanges();
+  });
+
+  afterEach(() => {
+    httpTestingController.verify();
   });
 
   it('should create with idle file rows', () => {
@@ -215,6 +224,127 @@ describe('ConfigurationComponent', () => {
 
     createJob$.error({ error: { detail: 'boom' } });
     expect(component.isSubmitting).toBeFalse();
+    expect(component.needsFreshJobIdOnRetry).toBeTrue();
     expect(component.jobFailedMessages[0].detail).toContain('boom');
+  });
+
+  it('should reject duplicate filename across core and substituent rows', () => {
+    filesApiSpy.uploadFileBucketNameUploadPost.and.returnValue(of({ jobID: 'job-111' } as any));
+    const coresFile = new File(['cores'], 'same.cdxml');
+    const subsFile = new File(['subs'], 'same.cdxml');
+
+    component.onUploadedFile(coresFile, component.fileUploadArray[0]);
+    component.onUploadedFile(subsFile, component.fileUploadArray[1]);
+
+    expect(filesApiSpy.uploadFileBucketNameUploadPost).toHaveBeenCalledTimes(1);
+    expect(component.fileUploadArray[1].status).toBe('error');
+    expect(component.fileUploadArray[1].uploadedFile).toBeNull();
+    expect(component.hasBackendError).toBeTrue();
+    expect(component.jobFailedMessages[0].detail).toContain('same.cdxml');
+  });
+
+  it('should let queued second upload recover cleanly if minting first upload is removed', () => {
+    const firstResponse$ = new Subject<any>();
+    const secondResponse$ = new Subject<any>();
+    filesApiSpy.uploadFileBucketNameUploadPost.and.returnValues(firstResponse$, secondResponse$);
+
+    const coresFile = new File(['cores'], 'cores.cdxml');
+    const subsFile = new File(['subs'], 'subs.cdxml');
+
+    component.onUploadedFile(coresFile, component.fileUploadArray[0]);
+    component.onUploadedFile(subsFile, component.fileUploadArray[1]);
+
+    component.removeFile(component.fileUploadArray[0]);
+
+    expect(component.pendingUploads).toBe(1);
+    expect(filesApiSpy.uploadFileBucketNameUploadPost).toHaveBeenCalledTimes(2);
+    expect(filesApiSpy.uploadFileBucketNameUploadPost).toHaveBeenCalledWith(JobType.Molli, subsFile, undefined);
+
+    secondResponse$.next({ jobID: 'job-recovered' });
+    secondResponse$.complete();
+
+    expect(component.pendingUploads).toBe(0);
+    expect(component.jobId).toBe('job-recovered');
+    expect(component.fileUploadArray[1].status).toBe('success');
+  });
+
+  it('should preserve sibling row errors when removing one row and treat mismatched jobID as error', () => {
+    filesApiSpy.uploadFileBucketNameUploadPost.and.returnValues(
+      throwError(() => ({ error: { detail: 'bad cores' } })),
+      throwError(() => ({ error: { detail: 'bad subs' } }))
+    );
+
+    component.onUploadedFile(new File(['c'], 'cores.cdxml'), component.fileUploadArray[0]);
+    component.onUploadedFile(new File(['s'], 'subs.cdxml'), component.fileUploadArray[1]);
+
+    expect(component.jobFailedMessages.length).toBe(2);
+    component.removeFile(component.fileUploadArray[0]);
+    expect(component.hasBackendError).toBeTrue();
+    expect(component.jobFailedMessages.length).toBe(1);
+    expect(component.jobFailedMessages[0].detail).toContain('subs.cdxml');
+
+    filesApiSpy.uploadFileBucketNameUploadPost.and.returnValues(
+      of({ jobID: 'job-a' } as any),
+      of({ jobID: 'job-b' } as any)
+    );
+    component.onUploadedFile(new File(['c'], 'cores.cdxml'), component.fileUploadArray[0]);
+    component.onUploadedFile(new File(['s'], 'subs.cdxml'), component.fileUploadArray[1]);
+    expect(component.fileUploadArray[1].status).toBe('error');
+  });
+
+  it('should re-upload both files on retry after createJob failure and navigate on success', () => {
+    const navigateSpy = spyOn(router, 'navigate');
+    const coresFile = new File(['c'], 'cores.cdxml');
+    const subsFile = new File(['s'], 'subs.cdxml');
+
+    component.jobId = 'job-old';
+    component.fileUploadArray[0].uploadedFile = coresFile;
+    component.fileUploadArray[1].uploadedFile = subsFile;
+    component.userEmail = ' user@example.com ';
+
+    jobsApiSpy.createJobJobTypeJobsPost.and.returnValue(
+      throwError(() => ({ error: { detail: 'temporary failure' } }))
+    );
+    component.submitData();
+    expect(component.needsFreshJobIdOnRetry).toBeTrue();
+
+    filesApiSpy.uploadFileBucketNameUploadPost.and.returnValues(
+      of({ jobID: 'job-new' } as any),
+      of({ jobID: 'job-new' } as any)
+    );
+    jobsApiSpy.createJobJobTypeJobsPost.and.returnValue(of({ job_id: 'job-new' } as any));
+
+    component.submitData();
+
+    expect(filesApiSpy.uploadFileBucketNameUploadPost).toHaveBeenCalledTimes(2);
+    expect(filesApiSpy.uploadFileBucketNameUploadPost.calls.argsFor(0)).toEqual([JobType.Molli, coresFile, undefined]);
+    expect(filesApiSpy.uploadFileBucketNameUploadPost.calls.argsFor(1)).toEqual([JobType.Molli, subsFile, 'job-new']);
+    expect(jobsApiSpy.createJobJobTypeJobsPost).toHaveBeenCalledWith(JobType.Molli, {
+      job_id: 'job-new',
+      run_id: '',
+      job_info: JSON.stringify({ CORES_FILE_NAME: 'cores.cdxml', SUBS_FILE_NAME: 'subs.cdxml' }),
+      email: 'user@example.com',
+    });
+    expect(component.needsFreshJobIdOnRetry).toBeFalse();
+    expect(navigateSpy).toHaveBeenCalledWith(['/results', 'job-new']);
+  });
+
+  it('should navigate on use_example and guard invalid email subscription', () => {
+    const navigateSpy = spyOn(router, 'navigate');
+    component.disableCopyPaste = true;
+    component.selectedInputMethod = 'use_example';
+    component.submitData();
+    expect(navigateSpy).toHaveBeenCalledWith(['/results', ExampleKey.EXAMPLE1]);
+
+    component.userEmail = 'not-an-email';
+    component.subscribeToEmail = true;
+    component.subscribeMailingList();
+    expect(component.subscribeToEmail).toBeFalse();
+    expect(backendServiceSpy.addEmail).not.toHaveBeenCalled();
+
+    component.userEmail = 'valid@example.com';
+    component.subscribeToEmail = true;
+    component.subscribeMailingList();
+    expect(backendServiceSpy.addEmail).toHaveBeenCalledWith('valid@example.com');
   });
 });

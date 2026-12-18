@@ -181,9 +181,11 @@ describe('ConfigurationComponent', () => {
     const coresFile = new File(['cores'], 'cores.cdxml');
     component.onUploadedFile(coresFile, component.fileUploadArray[0]);
     expect(component.pendingUploads).toBe(1);
+    expect(firstResponse$.observed).toBeTrue();
 
     component.removeFile(component.fileUploadArray[0]);
 
+    expect(firstResponse$.observed).toBeFalse();
     expect(component.pendingUploads).toBe(0);
     expect(component.fileUploadArray[0].uploadedFile).toBeNull();
     expect(component.fileUploadArray[0].status).toBe('idle');
@@ -346,5 +348,94 @@ describe('ConfigurationComponent', () => {
     component.subscribeToEmail = true;
     component.subscribeMailingList();
     expect(backendServiceSpy.addEmail).toHaveBeenCalledWith('valid@example.com');
+  });
+
+  it('should keep submit enabled and retryable when cores re-upload fails after createJob failure', () => {
+    const coresFile = new File(['c'], 'cores.cdxml');
+    const subsFile = new File(['s'], 'subs.cdxml');
+
+    component.jobId = 'job-old';
+    component.fileUploadArray[0].uploadedFile = coresFile;
+    component.fileUploadArray[0].status = 'success';
+    component.fileUploadArray[1].uploadedFile = subsFile;
+    component.fileUploadArray[1].status = 'success';
+
+    jobsApiSpy.createJobJobTypeJobsPost.and.returnValue(
+      throwError(() => ({ error: { detail: 'create failed' } }))
+    );
+    component.submitData();
+    expect(component.needsFreshJobIdOnRetry).toBeTrue();
+
+    filesApiSpy.uploadFileBucketNameUploadPost.and.returnValue(
+      throwError(() => ({ error: { detail: 'upload unavailable' } }))
+    );
+    component.submitData();
+    fixture.detectChanges();
+
+    const submitButton: HTMLButtonElement | null = fixture.nativeElement.querySelector('div.buttons button');
+    expect(component.isSubmitting).toBeFalse();
+    expect(component.needsFreshJobIdOnRetry).toBeTrue();
+    expect(component.isSubmitDisabled()).toBeFalse();
+    expect(submitButton?.disabled).toBeFalse();
+
+    const navigateSpy = spyOn(router, 'navigate');
+    filesApiSpy.uploadFileBucketNameUploadPost.and.returnValues(
+      of({ jobID: 'job-retry-ok' } as any),
+      of({ jobID: 'job-retry-ok' } as any)
+    );
+    jobsApiSpy.createJobJobTypeJobsPost.and.returnValue(of({ job_id: 'job-retry-ok' } as any));
+    component.submitData();
+    expect(navigateSpy).toHaveBeenCalledWith(['/results', 'job-retry-ok']);
+  });
+
+  it('should retain needsFreshJobIdOnRetry until all rows are removed', () => {
+    const coresFile = new File(['c'], 'cores.cdxml');
+    const subsFile = new File(['s'], 'subs.cdxml');
+
+    component.jobId = 'job-old';
+    component.fileUploadArray[0].uploadedFile = coresFile;
+    component.fileUploadArray[1].uploadedFile = subsFile;
+    jobsApiSpy.createJobJobTypeJobsPost.and.returnValue(
+      throwError(() => ({ error: { detail: 'create failed' } }))
+    );
+    component.submitData();
+    expect(component.needsFreshJobIdOnRetry).toBeTrue();
+
+    component.removeFile(component.fileUploadArray[1]);
+    expect(component.needsFreshJobIdOnRetry).toBeTrue();
+
+    component.removeFile(component.fileUploadArray[0]);
+    expect(component.needsFreshJobIdOnRetry).toBeFalse();
+    expect(component.jobId).toBe('');
+  });
+
+  it('should not start queued second upload when destroyed during first upload', () => {
+    const firstResponse$ = new Subject<any>();
+    const secondResponse$ = new Subject<any>();
+    filesApiSpy.uploadFileBucketNameUploadPost.and.returnValues(firstResponse$, secondResponse$);
+
+    component.onUploadedFile(new File(['c'], 'cores.cdxml'), component.fileUploadArray[0]);
+    component.onUploadedFile(new File(['s'], 'subs.cdxml'), component.fileUploadArray[1]);
+    expect(filesApiSpy.uploadFileBucketNameUploadPost).toHaveBeenCalledTimes(1);
+
+    component.ngOnDestroy();
+    expect(filesApiSpy.uploadFileBucketNameUploadPost).toHaveBeenCalledTimes(1);
+    expect(firstResponse$.observed).toBeFalse();
+  });
+
+  it('should hide row upload error banner when switching to use_example mode', () => {
+    filesApiSpy.uploadFileBucketNameUploadPost.and.returnValue(
+      throwError(() => ({ error: { detail: 'bad file' } }))
+    );
+    component.onUploadedFile(new File(['c'], 'cores.cdxml'), component.fileUploadArray[0]);
+    expect(component.hasBackendError).toBeTrue();
+
+    component.selectedInputMethod = 'use_example';
+    component.onInputMethodChange();
+    expect(component.hasBackendError).toBeFalse();
+
+    component.selectedInputMethod = 'copy_and_paste';
+    component.onInputMethodChange();
+    expect(component.hasBackendError).toBeTrue();
   });
 });

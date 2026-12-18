@@ -108,12 +108,12 @@ export class ConfigurationComponent implements OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.destroy$.next();
+    this.destroy$.complete();
     this.fileUploadArray?.forEach((item) => this.cancelRowUpload(item));
     if (this.mailingListSub && !this.mailingListSub.closed) {
       this.mailingListSub.unsubscribe();
     }
-    this.destroy$.next();
-    this.destroy$.complete();
   }
 
   onInputMethodChange(): void {
@@ -140,10 +140,13 @@ export class ConfigurationComponent implements OnDestroy {
   }
 
   private refreshErrorBanner(): void {
+    const rowDetails = this.selectedInputMethod === 'copy_and_paste'
+      ? this.fileUploadArray
+          .map((item) => item.errorMessage)
+          .filter((msg: string) => Boolean(msg))
+      : [];
     const details = [
-      ...this.fileUploadArray
-        .map((item) => item.errorMessage)
-        .filter((msg: string) => Boolean(msg)),
+      ...rowDetails,
       ...(this.submitErrorMessage ? [this.submitErrorMessage] : []),
     ];
     this.hasBackendError = details.length > 0;
@@ -226,21 +229,21 @@ export class ConfigurationComponent implements OnDestroy {
     file.status_details = '';
     file.errorMessage = '';
     file.results = null;
-    this.needsFreshJobIdOnRetry = false;
     this.submitErrorMessage = '';
     this.refreshErrorBanner();
 
     if (this.fileUploadArray.every((item) => !item.uploadedFile && (!item.uploadSub || item.uploadSub.closed))) {
       this.jobId = '';
       this.pendingJobId$ = null;
+      this.needsFreshJobIdOnRetry = false;
     }
   }
 
-  private validateUploadResponse(resp: any): void {
+  private validateUploadResponse(resp: any, enforceExistingJobId: boolean = true): void {
     if (!resp?.jobID) {
       throw new Error('Upload response did not include a jobID.');
     }
-    if (this.jobId && resp.jobID !== this.jobId) {
+    if (enforceExistingJobId && this.jobId && resp.jobID !== this.jobId) {
       throw new Error('Upload response returned a mismatched jobID.');
     }
   }
@@ -322,7 +325,7 @@ export class ConfigurationComponent implements OnDestroy {
       return true;
     }
     if (this.selectedInputMethod === 'copy_and_paste') {
-      return !this.areAllFilesUploaded() || this.pendingUploads > 0 || !this.jobId;
+      return !this.areAllFilesUploaded() || this.pendingUploads > 0 || (!this.jobId && !this.needsFreshJobIdOnRetry);
     }
     return true;
   }
@@ -386,32 +389,28 @@ export class ConfigurationComponent implements OnDestroy {
       console.log(`Submitting MOLLI job:`, data);
       this.isSubmitting = true;
       const submitJob$ = this.needsFreshJobIdOnRetry
-        ? (() => {
-            this.jobId = '';
-            this.pendingJobId$ = null;
-            return this.filesApi.uploadFileBucketNameUploadPost(JobType.Molli, data.cores, undefined).pipe(
-              tap((resp) => {
-                this.validateUploadResponse(resp);
-                this.jobId = resp.jobID;
-              }),
-              switchMap((resp) =>
-                this.filesApi.uploadFileBucketNameUploadPost(JobType.Molli, data.subs, resp.jobID).pipe(
-                  tap((subResp) => this.validateUploadResponse(subResp))
-                )
-              ),
-              switchMap(() =>
-                this.jobsApi.createJobJobTypeJobsPost(JobType.Molli, {
-                  job_id: this.jobId,
-                  run_id: '',   // TODO: support multiple runs?
-                  job_info: JSON.stringify({
-                    CORES_FILE_NAME: data.cores.name,
-                    SUBS_FILE_NAME: data.subs.name,
-                  }),
-                  email: trimmedEmail,
-                })
+        ? this.filesApi.uploadFileBucketNameUploadPost(JobType.Molli, data.cores, undefined).pipe(
+            tap((resp) => {
+              this.validateUploadResponse(resp, false);
+              this.jobId = resp.jobID;
+            }),
+            switchMap((resp) =>
+              this.filesApi.uploadFileBucketNameUploadPost(JobType.Molli, data.subs, resp.jobID).pipe(
+                tap((subResp) => this.validateUploadResponse(subResp))
               )
-            );
-          })()
+            ),
+            switchMap(() =>
+              this.jobsApi.createJobJobTypeJobsPost(JobType.Molli, {
+                job_id: this.jobId,
+                run_id: '',   // TODO: support multiple runs?
+                job_info: JSON.stringify({
+                  CORES_FILE_NAME: data.cores.name,
+                  SUBS_FILE_NAME: data.subs.name,
+                }),
+                email: trimmedEmail,
+              })
+            )
+          )
         : this.jobsApi.createJobJobTypeJobsPost(JobType.Molli, {
             job_id: this.jobId,
             run_id: '',   // TODO: support multiple runs?

@@ -1,12 +1,13 @@
 <p-fileUpload
+    #fileUpload
     name="demo[]"
     styleClass="file_upload"
 
-    url="https://www.primefaces.org/cdn/api/upload.php"
+    [customUpload]="true"
 
     [multiple]="false"
     accept=".cdxml"
-    [maxFileSize]="1000000"
+    [maxFileSize]="100000000"
 
     [auto]="true"
 
@@ -15,7 +16,7 @@
     uploadStyleClass="p-button-text"
     [showCancelButton]="false"
 
-    (onUpload)="onUpload($event)"
+    (uploadHandler)="onUpload($event, fileUpload)"
 >
     <ng-template pTemplate="toolbar">
         <div class="instructions">
@@ -28,7 +29,7 @@
     </ng-template>
 
     <ng-template pTemplate="content">
-        <div class="flex align-top gap-3 mt-1" *ngIf="!uploadStructureFile">
+        <div class="flex align-top gap-3 mt-1">
             <ng-container *ngIf="type == 'core'">
                 <svg width="50" height="48" viewBox="0 0 50 48" fill="none" xmlns="http://www.w3.org/2000/svg">
                     <g clip-path="url(#clip0_451_29849)">
@@ -118,9 +119,5 @@
                 </div>
             </div>
         </div>
-
-        <ng-container *ngIf="uploadStructureFile">
-            {{uploadStructureFile.name}} - {{uploadStructureFile.size}} bytes
-        </ng-container>
     </ng-template>
 </p-fileUpload>

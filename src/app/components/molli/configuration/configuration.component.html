@@ -12,7 +12,7 @@
 
         <p-panel styleClass="padded">
             <ng-template pTemplate="header">
-                <p-selectButton [options]="inputMethods" [(ngModel)]="selectedInputMethod" optionValue="value">
+                <p-selectButton [options]="inputMethods" [(ngModel)]="selectedInputMethod" optionValue="value" [disabled]="isSubmitting" (onChange)="onInputMethodChange()">
                     <ng-template let-item>
                         <i [class]="item.icon"></i>{{item.label}}
                     </ng-template>
@@ -52,10 +52,10 @@
                                 <td class="column_size">{{ file.uploadedFile.size | bytes }}</td>
                                 <td class="column_type">{{ file.type }}</td>
                                 <td class="column_status">
-<!-- todo: remove hardcoded true/false in ngIf expressions here once validation is possible -->
-                                    <p-chip label="Processing" icon="pi pi-spin pi-spinner" styleClass="status_processing" *ngIf="false && file.status == 'processing'"></p-chip>
-                                    <p-chip label="Success" icon="pi pi-check" styleClass="status_success" *ngIf="true || file.status == 'success'"></p-chip>
-                                    <p-chip label="Warning" icon="pi pi-exclamation-triangle" styleClass="status_warning" *ngIf="false && file.status == 'warning'"></p-chip>
+                                    <p-chip label="Processing" icon="pi pi-spin pi-spinner" styleClass="status_processing" *ngIf="file.status == 'processing'"></p-chip>
+                                    <p-chip label="Success" icon="pi pi-check" styleClass="status_success" *ngIf="file.status == 'success'"></p-chip>
+                                    <p-chip label="Warning" icon="pi pi-exclamation-triangle" styleClass="status_warning" *ngIf="file.status == 'warning'"></p-chip>
+                                    <p-chip label="Error" icon="pi pi-times-circle" styleClass="status_error" *ngIf="file.status == 'error'"></p-chip>
                                 </td>
                                 <td class="column_status_details" [innerHTML]="file.status_details"></td>
                                 <td class="column_action">
@@ -63,19 +63,22 @@
                                       <!-- TODO remove ngIf-ed out cases here once available -->
                                         <p-button *ngIf="false" icon="pi pi-eye" styleClass="p-button-rounded p-button-text" (click)="reviewResults(file)" pTooltip="Review Results" tooltipPosition="top"></p-button>
                                         <p-button *ngIf="false" icon="pi pi-undo" styleClass="p-button-rounded p-button-text" pTooltip="Undo" tooltipPosition="top"></p-button>
-                                        <p-button icon="pi pi-times" styleClass="p-button-rounded p-button-text" (click)="file.uploadedFile = null" pTooltip="Delete" tooltipPosition="top"></p-button>
+                                        <p-button icon="pi pi-times" styleClass="p-button-rounded p-button-text" [disabled]="isSubmitting" (click)="removeFile(file)" pTooltip="Delete" tooltipPosition="top"></p-button>
                                     </div>
                                 </td>
                             </tr>
 
                             <tr *ngIf="!file.uploadedFile">
-                                <td colspan="7" style="background-color: #f8f8f8;">
+                                <td colspan="6" style="background-color: #f8f8f8;">
 
                                     <div class="upload_bar">
                                         <app-structure-file-upload
                                             [type]="file.type"
                                             (onUploadedFile)="onUploadedFile($event, file)"
                                         ></app-structure-file-upload>
+                                        <small class="p-error block mt-2" *ngIf="file.status === 'error' && file.errorMessage">
+                                            {{ file.errorMessage }}
+                                        </small>
                                     </div>
 
                                 </td>
@@ -126,7 +129,10 @@
             <h3 class="pt-5">Email</h3>
             <h5>Enter an email address to receive a notification when your results are ready.</h5>
             <div class="email">
-            <input type="email" name="email" pInputTextarea placeholder="Email" [(ngModel)]="userEmail" ngModel #email="ngModel" email="true">
+            <input type="email" name="email" pInputText placeholder="Email" [(ngModel)]="userEmail" #email="ngModel" email="true">
+            <small class="p-error block mt-1" *ngIf="email.invalid && (email.dirty || email.touched)">
+                Please enter a valid email address.
+            </small>
             </div>
             <div class="email">
                 <p-checkbox [(ngModel)]="subscribeToEmail" [binary]="true" inputId="binary" label="Check the box to receive future updates!" (onChange)="subscribeMailingList()"></p-checkbox>
@@ -139,7 +145,7 @@
             <div class="buttons">
                 <br>
                 <button pButton type="button" label="Get the Molli Result" (click)="submitData()"
-                    icon="pi pi-arrow-right" iconPos="right" styleClass="p-button-xs" [disabled]="false && (selectedInputMethod==='copy_and_paste') && fileUploadArray.length === 2"></button>
+                    icon="pi pi-arrow-right" iconPos="right" styleClass="p-button-xs" [loading]="isSubmitting" [disabled]="isSubmitDisabled()"></button>
             </div>
         </div>
     </div>
